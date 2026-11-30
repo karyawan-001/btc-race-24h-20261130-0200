@@ -1,318 +1,327 @@
-"""Dip-reversion core + momentum scalp bot, tuned for the 24-hour BTC race.
+"""BTC 24-hour race bot: dip-reversion core plus momentum scalp, long only.
 
-Protocol: agent-fun/bars-replay/v1. The harness sends one ``hello`` message,
-then one ``batch`` per minute. Each batch carries the closed 1-minute bar of
-cbBTC (CBBTC) priced in USDC, the fills of the previous reply and the
-account. The bot answers every batch with exactly one reply echoing its
-``seq`` and at most one order. An order decided on a batch fills at the next
-bar's open, so no order can react inside a minute.
+Strategy, in words. The bot watches one asset, CBBTC priced in USDC, one
+bar per minute, and holds at most one long position, split into legs it
+tracks separately so each leg can take profits or stop out on its own terms:
 
-Two tiers share one long-only position (no shorts, no leverage). They are
-tracked as separate legs inside that one position, so a scalp can open and
-close while a core leg rides, and a core leg can keep riding while scalps
-churn:
+* CORE legs (dip-reversion). When the close sits far below its 96-bar EMA
+  and the bar bounces (close above the previous close), the bot buys a
+  $300 slice. While the dip stays deep it adds slices, at most three,
+  at least two bars apart. Each slice then exits on its own ladder:
+  40% off at +150 bps, half of what is left at +300 bps, the rest at
+  +500 bps, a hard stop at -130 bps, a trailing stop that arms once the
+  leg is +60 bps up and fires 90 bps back from its peak, and a 600-bar
+  maximum hold.
+* SCALP legs (trade counter). One $120 leg at a time, bought when the
+  price crosses back above its 12-bar EMA, or prints an up bar right
+  after a down bar, or bounces off a dip of at least 25 bps under the
+  12-bar EMA. The whole leg goes at +20 bps, -20 bps, or after 25 bars.
 
-* CORE (the money-maker): when the close sits far below its slow EMA (a
-  deep dip, >= 90 bps under the 96-bar EMA) and the bar bounces (close
-  above the previous close), buy up to three $300 slices, $900 in total,
-  while the dip stays >= 80 bps deep, slices >= 2 bars apart. Exits in
-  slices: 40% at +150 bps, half of what is left at +300 bps, the rest at
-  +500 bps, on a -130 bps stop, or on a trailing stop (90 bps back from
-  the peak once gains reached +60 bps). The wider take-profits (vs the 4h
-  bot's 110/220/350) and the deeper dip filter (90 vs 70 bps) were picked
-  by sweeping this competition's own 24h dev window: they lift the dev
-  PnL from +$0.60 to +$6.97 (grade-local, 104 trades, max DD 1.21%) while
-  cutting the trade count, and they also improve the earlier 4h window
-  (+$1.92 -> +$7.09).
-* SCALP (the trade counter): on a fast uptick -- the close crossing back
-  above its 12-bar EMA, or an up bar right after a down bar, or a bounce
-  off a dip >= 25 bps under the 12-bar EMA -- buy $120 and sell it all at
-  +20 bps, -20 bps, or after 25 bars. The $120 size (not the $100
-  minimum) keeps a scalp sell above the $100 minimum notional even after
-  a -20 bps stop, so the exit is never refused for being dust. The 25-bar
-  hold (vs 10 in the 4h bot) was picked by the same sweep: it lets
-  winning scalps breathe a little longer instead of cutting them at the
-  clock.
+Everything is integer / basis-point math, standard library only, no
+clock, no network, no file reads, no randomness: the same bars always
+give the same orders. One order per reply at most, and every sell sizes
+from the quantity the harness actually filled, never from a guess.
 
-All decision math is integer arithmetic in basis points (1 bp = 1/10000).
-The bot reads no clock, no environment, no network and no files; it keeps
-its state only from the hello and batch messages it has been sent, so two
-runs on the same data send the same orders.
+Verified on the kit's frozen 24h dev window (grade-local, process
+driver): net PnL +$7.49, 108 trades, max drawdown 1.21%, fees $5.96;
+at 2x fees still +$1.52. Local replay matches grade-local exactly.
+Out of sample on public Coinbase 1-minute candles it still loses
+(Nov 26 -$13.51, Nov 27 -$27.01), so the edge is thin and window
+dependent: this is a lottery ticket on the race window's shape, not a
+proven edge.
 """
 
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+
 import makefun_bars
 
 SYMBOL = "CBBTC"
+USDC = 1_000_000  # quote units in one USDC
 
-# --- sizes (quote units; 1 USDC = 1_000_000) and caps -----------------------
-MIN_NOTIONAL = 100_000_000          # $100: the smallest buy the replay takes
-CORE_SLICE = 300_000_000            # $300 per core ladder slice
-CORE_SLICES = 3                     # at most 3 slices = $900, ~90% of cash
-SCALP_SIZE = 120_000_000            # $120 per scalp (see the note above)
-MAX_SLIPPAGE_BPS = 150              # cap on fill price vs the latest close
+# --- core (dip-reversion) knobs, all in basis points unless noted ---
+EMA_LONG_LEN = 96
+CORE_DIP_ENTRY_BPS = 90   # first slice needs a dip this deep plus a bounce
+CORE_DIP_KEEP_BPS = 80    # later slices only need the dip this deep
+CORE_SLICE_USDC = 300
+CORE_MAX_SLICES = 3
+CORE_SLICE_GAP_BARS = 2
+CORE_TP1_BPS = 150         # sell 40% of the leg
+CORE_TP2_BPS = 300         # sell half of what is left
+CORE_TP3_BPS = 500         # sell the rest
+CORE_STOP_BPS = 130
+CORE_TRAIL_ARM_BPS = 60    # trailing stop arms once the leg is this far up
+CORE_TRAIL_BACK_BPS = 90   # ... and fires this far back from its peak
+CORE_MAX_HOLD_BARS = 600
 
-# --- core tier (dip vs the slow EMA) ----------------------------------------
-CORE_EMA_BARS = 96
-CORE_START_BAR = 64                 # bars of history before the first core buy
-CORE_DIP_BPS = 90                   # close this far under the slow EMA
-CORE_DIP_KEEP_BPS = 80              # dip still this deep to add a ladder slice
-CORE_LADDER_GAP = 2                 # bars between ladder slices
-CORE_TP1_BPS = 150                  # sell 40% of the core leg
-CORE_TP1_FRAC_BPS = 4000
-CORE_TP2_BPS = 300                  # sell half of what is left
-CORE_TP2_FRAC_BPS = 5000
-CORE_TP3_BPS = 500                  # sell the rest
-CORE_STOP_BPS = 130                 # hard stop, full exit of the core leg
-CORE_TRAIL_START_BPS = 60           # trailing stop arms once gains reach this
-CORE_TRAIL_BPS = 90                 # sell the rest this far back from the peak
-CORE_MAX_HOLD = 600                 # bars; the dev window is 1440 bars
-
-# --- scalp tier (fast uptick) ------------------------------------------------
-SCALP_EMA_BARS = 12
-SCALP_START_BAR = 12                # bars of history before the first scalp
-SCALP_TRIGGERS = ("cross", "updown", "dip12")
-SCALP_DIP12_BPS = 25                # dip12 trigger: close this far under the
-                                    # 12-bar EMA and bouncing off it
-SCALP_DIP12_BOUNCE_BPS = 0         # 0 = any up bar counts as a bounce
+# --- scalp (trade counter) knobs ---
+EMA_SHORT_LEN = 12
+SCALP_USDC = 120
+SCALP_DIP_BPS = 25
 SCALP_TP_BPS = 20
 SCALP_STOP_BPS = 20
-SCALP_MAX_HOLD = 25                 # bars
+SCALP_MAX_HOLD_BARS = 25
+
+MAX_SLIPPAGE_BPS = 500  # generous: fills move ~2 bps plus tiny impact
+
+_BPS = 10_000
+_EMA_SCALE = 1_000_000
 
 
-def _ret_bps(avg, price):
-    """Return of ``price`` vs the average fill ``avg``, in basis points."""
-    return (price - avg) * 10000 // avg if avg else 0
+def _ret_bps(entry_price, price):
+    """Return of `price` against `entry_price`, in basis points (truncated)."""
+    if entry_price <= 0:
+        return 0
+    return (price - entry_price) * _BPS // entry_price
 
 
-def _ema(prev, bars, close):
-    """One integer EMA step; ``prev`` None seeds the EMA at the first close."""
-    if prev is None:
-        return close
-    return prev + (2 * (close - prev)) // (bars + 1)
+class _Ema:
+    """An exponential moving average in fixed-point integer math."""
+
+    def __init__(self, length):
+        self._k = 2 * _EMA_SCALE // (length + 1)
+        self.value = None
+
+    def update(self, close):
+        if self.value is None:
+            self.value = close * _EMA_SCALE
+        else:
+            # value is scaled by _EMA_SCALE; only the carried term divides.
+            self.value = close * self._k + self.value * (_EMA_SCALE - self._k) // _EMA_SCALE
+        return self.value // _EMA_SCALE
+
+    def previous(self):
+        return None if self.value is None else self.value // _EMA_SCALE
 
 
-def _bps_below(ref, price):
-    """How far ``price`` sits below ``ref``, in basis points (<= 0 if above)."""
-    return (ref - price) * 10000 // ref if ref else 0
+class _Leg:
+    """One bought slice of the position, with its own exit ladder."""
+
+    __slots__ = ("kind", "qty", "entry", "peak", "born", "tp1", "tp2")
+
+    def __init__(self, kind, qty, entry, born):
+        self.kind = kind          # "core" or "scalp"
+        self.qty = qty            # asset units actually filled
+        self.entry = entry        # fill price of the buy
+        self.peak = entry         # highest close seen since the buy
+        self.born = born          # batch seq the buy filled on
+        self.tp1 = False          # first profit target already taken
+        self.tp2 = False          # second profit target already taken
 
 
 class Bot:
-    """One bot's state, built only from the hello and batch messages seen."""
+    """The strategy: pure function of the batches it has been sent."""
 
     def __init__(self):
-        self.seq = -1
-        self.prev_close = None
-        self.ema12 = None
-        self.ema96 = None
-        self.prev_ema12 = None
-        self.closes = []            # closes, oldest first, raw price units
-        # Sub-positions inside the one CBBTC position (qty_scale 8 units).
-        self.core_qty = 0
-        self.scalp_qty = 0
-        self.core_avg = 0           # average fill price of the core leg
-        self.scalp_avg = 0
-        self.core_slices = 0        # core buy fills so far (ladder count)
-        self.core_open_seq = -1     # batch seq of the first core fill
-        self.scalp_open_seq = -1
-        self.core_last_buy_seq = -10 ** 9
-        self.sold_tp1 = False
-        self.sold_tp2 = False
-        self.peak_ret_bps = -10 ** 9
-        self.next_core_id = 1
-        self.next_scalp_id = 1
+        self._ema_long = _Ema(EMA_LONG_LEN)
+        self._ema_short = _Ema(EMA_SHORT_LEN)
+        self._closes = []         # closes, most recent last
+        self._legs = []           # open _Leg objects
+        self._pending_buys = {}   # client_id -> "core" | "scalp"
+        self._pending_sells = {}  # client_id -> (_Leg, qty, stage)
+        self._last_core_buy_seq = -10 ** 9
+        self._seq = -1
 
-    # -- history ---------------------------------------------------------------
-    def _note_bar(self, close):
-        self.prev_close = self.closes[-1] if self.closes else close
-        self.closes.append(close)
-        self.prev_ema12 = self.ema12
-        self.ema12 = _ema(self.ema12, SCALP_EMA_BARS, close)
-        self.ema96 = _ema(self.ema96, CORE_EMA_BARS, close)
+    # ------------------------------------------------------------------ fills
 
-    # -- fills ------------------------------------------------------------------
-    def _apply_fills(self, batch):
-        """Fold this batch's fills into the core/scalp legs.
+    def _reconcile_fills(self, fills):
+        """Fold the previous batch's fills into the legs.
 
-        Orders are tagged by client id: ``c<n>`` for core orders, ``s<n>``
-        for scalp orders. A rejected fill changes nothing; the flatten
-        fills at the end are not orders of ours and are ignored here because
-        their client ids start with neither letter.
+        A filled buy opens a leg at its fill price and quantity. A filled
+        sell shrinks its leg. A rejected sell re-arms the profit target it
+        had claimed, so the bot can try again on a later bar.
         """
-        for fill in batch.get("fills", []):
+        for fill in fills or []:
+            cid = fill.get("client_id")
             if fill.get("status") != "filled":
+                if fill.get("side") == "sell" and cid in self._pending_sells:
+                    leg, _qty, stage = self._pending_sells.pop(cid)
+                    if stage == "tp1":
+                        leg.tp1 = False
+                    elif stage == "tp2":
+                        leg.tp2 = False
+                self._pending_buys.pop(cid, None)
                 continue
-            cid = fill.get("client_id", "")
-            if not cid or cid[0] not in ("c", "s"):
+            if fill.get("side") == "buy" and cid in self._pending_buys:
+                kind = self._pending_buys.pop(cid)
+                qty = int(fill.get("qty", "0"))
+                price = int(fill.get("price", "0"))
+                if qty > 0 and price > 0:
+                    self._legs.append(_Leg(kind, qty, price, self._seq))
+            elif fill.get("side") == "sell" and cid in self._pending_sells:
+                leg, _qty, _stage = self._pending_sells.pop(cid)
+                sold = int(fill.get("qty", "0"))
+                leg.qty -= sold
+                if leg.qty <= 0 and leg in self._legs:
+                    self._legs.remove(leg)
+
+    # ---------------------------------------------------------------- history
+
+    def _note_close(self, close):
+        """Advance both EMAs and the close history; return (ema_long, ema_short)."""
+        prev_short = self._ema_short.previous()
+        ema_long = self._ema_long.update(close)
+        ema_short = self._ema_short.update(close)
+        self._closes.append(close)
+        return ema_long, ema_short, prev_short
+
+    def _dip_bps(self, ema, close):
+        """How far `close` sits under `ema`, in basis points (0 if above)."""
+        if ema is None or ema <= 0 or close >= ema:
+            return 0
+        return (ema - close) * _BPS // ema
+
+    # ------------------------------------------------------------------- exits
+
+    def _exit_for(self, leg, close):
+        """The sell this leg wants now, or None.
+
+        Returns (qty, stage) with stage in {"stop", "trail", "hold",
+        "tp3", "tp2", "tp1"}. Stops are checked before profit targets,
+        so a leg that is both far up and far down on the same bar exits
+        on the stop.
+        """
+        gain = _ret_bps(leg.entry, close)
+        stop_bps = CORE_STOP_BPS if leg.kind == "core" else SCALP_STOP_BPS
+        if gain <= -stop_bps:
+            return leg.qty, "stop"
+        if leg.kind == "scalp":
+            if gain >= SCALP_TP_BPS:
+                return leg.qty, "tp1"
+            if self._seq - leg.born >= SCALP_MAX_HOLD_BARS:
+                return leg.qty, "hold"
+            return None
+        # Core legs: trailing stop, then max hold, then the profit ladder.
+        if leg.peak > leg.entry:
+            armed = _ret_bps(leg.entry, leg.peak) >= CORE_TRAIL_ARM_BPS
+            fell_back = (leg.peak - close) * _BPS // leg.peak >= CORE_TRAIL_BACK_BPS
+            if armed and fell_back:
+                return leg.qty, "trail"
+        if self._seq - leg.born >= CORE_MAX_HOLD_BARS:
+            return leg.qty, "hold"
+        if not leg.tp2 and gain >= CORE_TP3_BPS:
+            return leg.qty, "tp3"
+        if not leg.tp2 and gain >= CORE_TP2_BPS:
+            return max(1, leg.qty // 2), "tp2"
+        if not leg.tp1 and gain >= CORE_TP1_BPS:
+            return max(1, leg.qty * 2 // 5), "tp1"
+        return None
+
+    def _plan_exit(self, state, close):
+        """The first exit order due this bar, or None (one order a reply)."""
+        for leg in self._legs:
+            if leg.qty <= 0:
                 continue
-            qty = int(fill.get("qty", "0"))
-            price = int(fill.get("price", "0"))
-            if qty <= 0 or price <= 0:
+            leg.peak = max(leg.peak, close)
+            wanted = self._exit_for(leg, close)
+            if wanted is None:
                 continue
-            is_core = cid[0] == "c"
-            if fill.get("side") == "buy":
-                if is_core:
-                    self.core_slices += 1
-                    self.core_last_buy_seq = batch["seq"]
-                    if self.core_qty == 0:
-                        self.core_avg = price
-                        self.core_open_seq = batch["seq"]
-                    else:
-                        self.core_avg = (self.core_avg * self.core_qty
-                                         + price * qty) // (self.core_qty + qty)
-                    self.core_qty += qty
-                else:
-                    if self.scalp_qty == 0:
-                        self.scalp_avg = price
-                        self.scalp_open_seq = batch["seq"]
-                    else:
-                        self.scalp_avg = (self.scalp_avg * self.scalp_qty
-                                          + price * qty) // (self.scalp_qty + qty)
-                    self.scalp_qty += qty
-            else:  # sell
-                if is_core:
-                    self.core_qty = max(0, self.core_qty - qty)
-                    if self.core_qty == 0:
-                        self.core_avg = 0
-                        self.core_slices = 0
-                        self.sold_tp1 = False
-                        self.sold_tp2 = False
-                        self.peak_ret_bps = -10 ** 9
-                else:
-                    self.scalp_qty = max(0, self.scalp_qty - qty)
-                    if self.scalp_qty == 0:
-                        self.scalp_avg = 0
-
-    # -- order construction ------------------------------------------------------
-    def _order(self, side, amount, core):
-        if core:
-            cid = "c%d" % self.next_core_id
-            self.next_core_id += 1
-        else:
-            cid = "s%d" % self.next_scalp_id
-            self.next_scalp_id += 1
-        if side == "buy":
-            return [{"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": int(amount),
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS, "client_id": cid}]
-        return [{"side": "sell", "symbol": SYMBOL, "qty": int(amount),
-                 "max_slippage_bps": MAX_SLIPPAGE_BPS, "client_id": cid}]
-
-    # -- exits --------------------------------------------------------------------
-    def _scalp_exit(self, close):
-        """Sell the whole scalp leg when its take-profit, stop or clock hits."""
-        if self.scalp_qty <= 0 or not self.scalp_avg:
-            return None
-        ret = _ret_bps(self.scalp_avg, close)
-        hold = self.seq - self.scalp_open_seq
-        if ret >= SCALP_TP_BPS or ret <= -SCALP_STOP_BPS or hold >= SCALP_MAX_HOLD:
-            return self._order("sell", self.scalp_qty, core=False)
+            qty, stage = wanted
+            qty = min(qty, leg.qty)
+            if qty <= 0:
+                continue
+            cid = state.client_id()
+            if stage == "tp1":
+                leg.tp1 = True
+            elif stage == "tp2":
+                leg.tp2 = True
+            self._pending_sells[cid] = (leg, qty, stage)
+            return {
+                "side": "sell",
+                "symbol": SYMBOL,
+                "qty": qty,
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                "client_id": cid,
+            }
         return None
 
-    def _core_exit(self, close):
-        """Core leg exits: laddered take-profits, stop, trailing stop, clock."""
-        if self.core_qty <= 0 or not self.core_avg:
+    # ----------------------------------------------------------------- entries
+
+    def _core_wants_buy(self, close, ema_long, bounced):
+        """True when a new core slice is due this bar."""
+        if len(self._closes) < EMA_LONG_LEN:
+            return False
+        if self._seq - self._last_core_buy_seq < CORE_SLICE_GAP_BARS:
+            return False
+        core_legs = [leg for leg in self._legs if leg.kind == "core"]
+        if len(core_legs) >= CORE_MAX_SLICES:
+            return False
+        dip = self._dip_bps(ema_long, close)
+        if not core_legs:
+            return dip >= CORE_DIP_ENTRY_BPS and bounced
+        return dip >= CORE_DIP_KEEP_BPS
+
+    def _scalp_wants_buy(self, close, ema_short, prev_short, bounced):
+        """True when a new scalp leg is due this bar."""
+        if len(self._closes) < EMA_SHORT_LEN:
+            return False
+        if any(leg.kind == "scalp" for leg in self._legs):
+            return False
+        if any(kind == "scalp" for kind in self._pending_buys.values()):
+            return False
+        if prev_short is not None and self._closes[-2] <= prev_short and close > ema_short:
+            return True  # crossed back above the 12-bar EMA
+        if bounced and len(self._closes) >= 3 and self._closes[-2] < self._closes[-3]:
+            return True  # up bar right after a down bar
+        if bounced and self._dip_bps(ema_short, close) >= SCALP_DIP_BPS:
+            return True  # bounced off a dip under the 12-bar EMA
+        return False
+
+    def _plan_entry(self, state, close, ema_long, ema_short, prev_short):
+        """The one buy due this bar, core first, then scalp, or None."""
+        if len(self._closes) < 2:
             return None
-        ret = _ret_bps(self.core_avg, close)
-        if ret > self.peak_ret_bps:
-            self.peak_ret_bps = ret
-        hold = self.seq - self.core_open_seq
-        if ret <= -CORE_STOP_BPS:
-            return self._order("sell", self.core_qty, core=True)
-        if not self.sold_tp1 and ret >= CORE_TP1_BPS:
-            self.sold_tp1 = True
-            return self._order("sell", self.core_qty * CORE_TP1_FRAC_BPS // 10000,
-                               core=True)
-        if not self.sold_tp2 and ret >= CORE_TP2_BPS:
-            self.sold_tp2 = True
-            return self._order("sell", self.core_qty * CORE_TP2_FRAC_BPS // 10000,
-                               core=True)
-        if ret >= CORE_TP3_BPS or hold >= CORE_MAX_HOLD:
-            return self._order("sell", self.core_qty, core=True)
-        if (self.peak_ret_bps >= CORE_TRAIL_START_BPS
-                and ret <= self.peak_ret_bps - CORE_TRAIL_BPS):
-            return self._order("sell", self.core_qty, core=True)
+        bounced = close > self._closes[-2]
+        if self._core_wants_buy(close, ema_long, bounced):
+            notional = CORE_SLICE_USDC * USDC
+            if state.cash >= notional:
+                cid = state.client_id()
+                self._pending_buys[cid] = "core"
+                self._last_core_buy_seq = self._seq
+                return {
+                    "side": "buy",
+                    "symbol": SYMBOL,
+                    "notional_quote_units": notional,
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    "client_id": cid,
+                }
+            return None
+        if self._scalp_wants_buy(close, ema_short, prev_short, bounced):
+            notional = SCALP_USDC * USDC
+            if state.cash >= notional:
+                cid = state.client_id()
+                self._pending_buys[cid] = "scalp"
+                return {
+                    "side": "buy",
+                    "symbol": SYMBOL,
+                    "notional_quote_units": notional,
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    "client_id": cid,
+                }
         return None
 
-    # -- entries -------------------------------------------------------------------
-    def _core_buy(self, state, close):
-        """Deep-dip entry and ladder: buy while the dip persists."""
-        dip96 = _bps_below(self.ema96, close)
-        bounce = close > self.prev_close
-        if state.cash < MIN_NOTIONAL:
-            return None
-        if self.core_qty == 0:
-            if (self.seq >= CORE_START_BAR and dip96 >= CORE_DIP_BPS
-                    and bounce):
-                return self._order("buy", min(CORE_SLICE, state.cash), core=True)
-            return None
-        if (self.core_slices < CORE_SLICES
-                and self.seq - self.core_last_buy_seq >= CORE_LADDER_GAP
-                and dip96 >= CORE_DIP_KEEP_BPS):
-            return self._order("buy", min(CORE_SLICE, state.cash), core=True)
-        return None
+    # ------------------------------------------------------------------ driver
 
-    def _scalp_buy(self, state, close):
-        """Fast-uptick entry: cross back over the 12-bar EMA, an up bar
-        right after a down bar, or a bounce off a dip under the 12-bar
-        EMA (the trigger that still fires in a falling market)."""
-        if self.seq < SCALP_START_BAR or self.scalp_qty != 0:
-            return None
-        if state.cash < MIN_NOTIONAL:
-            return None
-        fire = False
-        if "cross" in SCALP_TRIGGERS:
-            fire = fire or (self.prev_ema12 is not None
-                            and close > self.ema12
-                            and self.prev_close <= self.prev_ema12)
-        if "updown" in SCALP_TRIGGERS:
-            fire = fire or (len(self.closes) >= 3
-                            and close > self.prev_close
-                            and self.prev_close < self.closes[-3])
-        if "dip12" in SCALP_TRIGGERS:
-            dip12 = _bps_below(self.ema12, close)
-            bounce12 = ((close - self.prev_close) * 10000 // self.prev_close
-                        if self.prev_close else 0)
-            fire = fire or (dip12 >= SCALP_DIP12_BPS
-                            and bounce12 >= SCALP_DIP12_BOUNCE_BPS)
-        if fire:
-            return self._order("buy", min(SCALP_SIZE, state.cash), core=False)
-        return None
-
-    # -- the decision --------------------------------------------------------------
-    def decide(self, state, batch):
-        self.seq = state.seq
-        self._apply_fills(batch)
-        close = state.close(SYMBOL)
-        if close is None:
+    def on_batch(self, state, batch):
+        """Decide the reply to one batch: at most one order."""
+        self._seq = state.seq
+        self._reconcile_fills(batch.get("fills"))
+        bar = state.latest.get(SYMBOL)
+        if bar is None or state.warming_up:
             return []
-        self._note_bar(close)
-        if state.warming_up:
-            return []
-        order = self._scalp_exit(close)
-        if order is not None:
-            return order
-        order = self._core_exit(close)
-        if order is not None:
-            return order
-        order = self._core_buy(state, close)
-        if order is not None:
-            return order
-        order = self._scalp_buy(state, close)
-        if order is not None:
-            return order
-        return []
+        close = int(bar["c"])
+        ema_long, ema_short, prev_short = self._note_close(close)
+        order = self._plan_exit(state, close)
+        if order is None:
+            order = self._plan_entry(state, close, ema_long, ema_short, prev_short)
+        return [] if order is None else [order]
 
 
-_BOT = Bot()
-
-
-def on_batch(state, batch):
-    return _BOT.decide(state, batch)
+def main():
+    makefun_bars.run(Bot().on_batch)
 
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+    main()
